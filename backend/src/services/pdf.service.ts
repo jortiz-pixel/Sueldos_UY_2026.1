@@ -58,6 +58,11 @@ interface EmployeeForPdf {
   fechaEgreso?: Date | null;
   salaryType: string;
   salarioNominal: bigint;
+  // Datos bancarios de la persona (donde se le abona la liquidación).
+  banco?: string | null;
+  bancoSucursal?: string | null;
+  bancoCuenta?: string | null;
+  bancoMoneda?: string | null;
   company: CompanyForPdf | null;
 }
 
@@ -275,6 +280,14 @@ export function generateReciboPDF(
       if (contrato?.regimenHorario) label(MIDX + 6, y, 'Horario:', contrato.regimenHorario, 40);
       y += 12;
       label(X0 + 6, y, 'Fecha de Pago:', liquidation.fechaPago ? ddmmyy(liquidation.fechaPago) : '', 66);
+      // Banco donde se abona la liquidación (datos bancarios de la persona).
+      const bancoTxt = [
+        employee.banco,
+        employee.bancoSucursal ? `Suc. ${employee.bancoSucursal}` : null,
+        employee.bancoCuenta ? `Cta. ${employee.bancoCuenta}` : null,
+        employee.bancoMoneda && employee.bancoMoneda !== 'UYU' ? employee.bancoMoneda : null,
+      ].filter(Boolean).join(' · ');
+      if (bancoTxt) label(MIDX + 6, y, 'Banco:', bancoTxt, 34);
       y += 12;
       doc.rect(X0, eTop - 3, Wt, y - eTop + 1).stroke();
 
@@ -360,11 +373,39 @@ export function generateReciboPDF(
       return y + 20;
     }
 
-    // Dos copias en la misma hoja
-    const yAfter1 = drawCopia(28, 'Original Empresa');
-    // Separador punteado
-    doc.lineWidth(0.5).strokeColor('#bbb').dash(3, { space: 3 }).moveTo(X0, yAfter1 + 6).lineTo(X1, yAfter1 + 6).stroke().undash();
-    drawCopia(yAfter1 + 16, 'Copia Empleado');
+    // ── Dos copias SIEMPRE en UNA hoja ──────────────────────────────
+    // Un recibo largo (p. ej. construcción, con muchos conceptos) no entra dos
+    // veces en A4 y PDFKit agregaba páginas sueltas con los totales. Se calcula un
+    // factor de escala para que las DOS copias (idénticas) entren en una sola hoja,
+    // y cada una se dibuja dentro de un transform (escala + traslación), así nunca
+    // se desborda a otra página.
+    const TOP0 = 28;          // margen superior de la 1.ª copia
+    const SEP = 14;           // separación entre copias
+    const BOTTOM = 18;        // margen inferior
+    // Altura "natural" (a escala 1) de una copia: cromo fijo + alto de las filas
+    // (la parte variable). Las filas con detalle miden ~16, las simples ~11.
+    const altoFilas = (fs: Fila[]) => fs.reduce((s, f) => s + (f.detalle ? 16 : 11), 0);
+    const rowsH = Math.max(altoFilas(habFilas), altoFilas(descFilas), 11);
+    const CHROME = 312;       // encabezado + cajas + totales + líquido + legal + firma
+    const naturalH = CHROME + rowsH;
+    const disponible = doc.page.height - TOP0 - SEP - BOTTOM; // alto útil para 2 copias
+    const S = Math.min(1, (disponible / 2) / naturalH);
+    // Dibuja una copia escalada (ancho centrado) a partir de offsetY. drawCopia usa
+    // coordenadas absolutas X0..X1 y empieza en y=0; el transform la escala y centra.
+    const placeCopia = (offsetY: number, label: string): number => {
+      doc.save();
+      const scaledW = Wt * S;
+      const left = (doc.page.width - scaledW) / 2;
+      doc.translate(left - X0 * S, offsetY);
+      doc.scale(S);
+      const endLocal = drawCopia(0, label); // y local 0..naturalH (< página → sin salto)
+      doc.restore();
+      return offsetY + endLocal * S;
+    };
+    const yAfter1 = placeCopia(TOP0, 'Original Empresa');
+    // Separador punteado entre las dos copias.
+    doc.lineWidth(0.5).strokeColor('#bbb').dash(3, { space: 3 }).moveTo(X0, yAfter1 + SEP / 2).lineTo(X1, yAfter1 + SEP / 2).stroke().undash();
+    placeCopia(yAfter1 + SEP, 'Copia Empleado');
 
     doc.end();
   });
