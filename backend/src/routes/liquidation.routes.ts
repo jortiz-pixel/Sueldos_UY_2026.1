@@ -13,7 +13,7 @@ import { calcularLiquidacionLicencia, calcularLiquidacionFinal } from '../servic
 import { calcularAportesObreros, calcularAportesPatronales, fonasaCargasDeSeguroSalud } from '../services/bps.service';
 import { resolverContratoEnMes } from '../services/contract.service';
 import { recordAudit } from '../services/audit.service';
-import { calcularIrpfMensual } from '../services/irpf.service';
+import { calcularIrpfMensual, calcularIrpfAguinaldo } from '../services/irpf.service';
 import { recalcularIrpfMensual } from '../services/irpfMensual.service';
 import { parametersService } from '../services/parameters.service';
 import { generateReciboPDF, reciboFilename } from '../services/pdf.service';
@@ -641,40 +641,86 @@ async function recalcularTotales(liquidationId: string): Promise<void> {
   });
 }
 
-// Recalcular un AGUINALDO re-derivando la BASE desde las mensuales ACTUALES del
-// semestre (Total de Haberes / 12), en vez de quedarse con la base congelada al
-// generarlo. Recomputa los descuentos estándar (jubilatorio topeado a la mitad,
-// FONASA 3%, FRL, IRPF) sobre esa base y CONSERVA los conceptos manuales (ajustes,
-// retención judicial, viáticos, etc.). Solo re-deriva en BORRADOR; si está
-// confirmado o no hay mensuales en el semestre, solo re-suma los totales.
+// Recalcula un AGUINALDO sobre su importe ACTUAL, y recomputa los descuentos
+// (jubilatorio topeado a la mitad, FONASA 3%, FRL, IRPF). Dos modos:
+//  • AUTOMÁTICO (por defecto): re-deriva el importe del aguinaldo desde las
+//    mensuales ACTUALES del semestre (Total de Haberes / 12), así se actualiza si
+//    se corrigen las mensuales.
+//  • MANUAL (el usuario editó el importe → flag `aguinaldoManual`): se RESPETA el
+//    importe cargado y solo se recomputan los descuentos sobre él.
+// Conserva los conceptos manuales (ajustes, retención judicial, viáticos, etc.) y
+// los haberes gravados manuales entran a la base. Solo recalcula en BORRADOR.
 async function recalcularAguinaldoInterna(liquidationId: string): Promise<void> {
-  const liq = await prisma.liquidation.findUnique({ where: { id: liquidationId }, include: { items: true } });
+  const liq = await prisma.liquidation.findUnique({
+    where: { id: liquidationId },
+    include: { items: true, period: { include: { company: true } } },
+  });
   if (!liq) return;
   if (liq.status !== LiquidationStatus.BORRADOR) { await recalcularTotales(liquidationId); return; }
-  const { mesesConsiderados } = await calcularAguinaldoBrutoSemestre(liq.employeeId, liq.year, liq.month);
-  if (mesesConsiderados === 0) { await recalcularTotales(liquidationId); return; }
-  // Conceptos ESTÁNDAR que recalcula el aguinaldo; el resto son manuales y se conservan.
-  const ESTANDAR = new Set(['AGUINALDO', 'BPS_JUBILATORIO', 'FONASA', 'FONASA_ADICIONAL', 'FRL', 'IRPF', 'BPS_IVS_PATRONAL']);
-  const manuales = liq.items.filter((i) => !ESTANDAR.has(i.concepto));
-  // Re-derivar la base desde las mensuales y recomputar los descuentos estándar
-  // (borra y recrea solo los estándar vía el servicio de aguinaldo).
-  await calcularAguinaldo({ employeeId: liq.employeeId, periodId: liq.periodId, year: liq.year, month: liq.month });
-  // Re-insertar los conceptos manuales que el servicio borró, y re-sumar totales.
-  if (manuales.length) {
-    await prisma.payrollItem.createMany({
-      data: manuales.map((m) => ({
-        liquidationId,
-        employeeId: m.employeeId,
-        itemType: m.itemType,
-        concepto: m.concepto,
-        descripcion: m.descripcion,
-        baseCalculo: m.baseCalculo,
-        rate: m.rate,
-        amount: m.amount,
-        calculationDetail: (m.calculationDetail ?? Prisma.DbNull) as Prisma.InputJsonValue,
-      })),
-    });
+  const employee = await prisma.employee.findUnique({ where: { id: liq.employeeId } });
+  if (!employee) { await recalcularTotales(liquidationId); return; }
+
+  const aguinaldoItem = liq.items.find((i) => i.concepto === 'AGUINALDO');
+  const detAg = aguinaldoItem?.calculationDetail as { aguinaldoManual?: boolean } | null | undefined;
+  const esManual = detAg?.aguinaldoManual === true;
+
+  // AUTOMÁTICO: refrescar el importe del aguinaldo desde las mensuales del semestre.
+  // MANUAL: respetar el importe cargado por el usuario.
+  if (!esManual && aguinaldoItem) {
+    const { bruto, sumaHaberesSemestre, mesesConsiderados } =
+      await calcularAguinaldoBrutoSemestre(liq.employeeId, liq.year, liq.month);
+    if (mesesConsiderados > 0) {
+      await prisma.payrollItem.update({ where: { id: aguinaldoItem.id }, data: { amount: bruto, baseCalculo: sumaHaberesSemestre } });
+      aguinaldoItem.amount = bruto; // para la base de abajo
+    }
   }
+
+  // Base gravada del aguinaldo = aguinaldo (editado o refrescado) + haberes gravados
+  // manuales. Se excluyen los no gravados (reintegros, viáticos, ajustes no gravados).
+  let base = 0n;
+  for (const it of liq.items) {
+    if (it.itemType !== ItemType.HABER) continue;
+    if (it.concepto === 'FALTAS' || it.concepto === 'HORAS_TARDE') { base += it.amount; continue; }
+    if (HABER_NO_GRAVADO.has(it.concepto)) continue;
+    base += it.amount;
+  }
+
+  const asOf = new Date(liq.year, liq.month - 1, 1);
+  const params = await parametersService.getPayrollParameters(asOf);
+  const bseRate = liq.period?.company?.bseRate ?? 0;
+  const companyId = liq.period?.companyId;
+  const contratoMes = companyId ? await resolverContratoEnMes(liq.employeeId, liq.year, liq.month, companyId) : null;
+  const cargasFonasa = fonasaCargasDeSeguroSalud(contratoMes?.seguroSalud);
+  const fonasaHijos = cargasFonasa ? (cargasFonasa.hijos ? 1 : 0) : employee.hijosACargo;
+  const fonasaConyuge = cargasFonasa ? cargasFonasa.conyuge : employee.conyugeACargo;
+
+  // Aportes sobre la base del aguinaldo: jubilatorio con TOPE A LA MITAD (MAXAPJ/2).
+  const obreros = calcularAportesObreros({ salarioNominal: base, hijosACargo: fonasaHijos, conyugeACargo: fonasaConyuge, params, bseRateEmpresa: bseRate, topeJubilatorioMedio: true });
+  const patronales = calcularAportesPatronales({ salarioNominal: base, hijosACargo: fonasaHijos, conyugeACargo: fonasaConyuge, params, bseRateEmpresa: bseRate });
+  // FONASA del aguinaldo: SOLO el 3% (el ADICIONAL se cobra en la mensualidad de
+  // junio/diciembre). El adicional figura en 0 (estilo GNS).
+  const fonasa3 = applyRate(base, params.fonasaBasicRate);
+  const irpf = calcularIrpfAguinaldo(base, obreros.jubilatorio, fonasa3, params);
+
+  const descuentos: Array<{ concepto: string; descripcion: string; baseCalculo: bigint; rate: number | null; amount: bigint; detail?: Prisma.InputJsonValue }> = [
+    { concepto: 'BPS_JUBILATORIO', descripcion: 'BPS Jubilatorio sobre aguinaldo', baseCalculo: obreros.baseJubilatorio, rate: params.bpsJubilatorioRate, amount: obreros.jubilatorio },
+    { concepto: 'FONASA', descripcion: 'FONASA (Seguro por Enfermedad) sobre aguinaldo', baseCalculo: base, rate: params.fonasaBasicRate, amount: fonasa3, detail: { soloSeguro: true, adicionalEnMensualidad: true } as unknown as Prisma.InputJsonValue },
+    { concepto: 'FONASA_ADICIONAL', descripcion: 'Adicional FONASA', baseCalculo: base, rate: 0, amount: 0n, detail: { adicionalEnMensualidad: true } as unknown as Prisma.InputJsonValue },
+    { concepto: 'FRL', descripcion: 'Fondo de Reconversión Laboral sobre aguinaldo', baseCalculo: base, rate: params.frlObreroRate, amount: obreros.frl },
+    { concepto: 'IRPF', descripcion: 'IRPF sobre aguinaldo', baseCalculo: base, rate: null, amount: irpf },
+  ];
+  for (const d of descuentos) {
+    const item = liq.items.find((i) => i.concepto === d.concepto && i.itemType === ItemType.DESCUENTO_OBRERO);
+    const dataItem = { baseCalculo: d.baseCalculo, rate: d.rate, amount: d.amount, descripcion: d.descripcion, calculationDetail: (d.detail ?? Prisma.DbNull) as Prisma.InputJsonValue };
+    if (item) await prisma.payrollItem.update({ where: { id: item.id }, data: dataItem });
+    else await prisma.payrollItem.create({ data: { liquidationId, employeeId: liq.employeeId, itemType: ItemType.DESCUENTO_OBRERO, concepto: d.concepto, ...dataItem } });
+  }
+  // Patronal BPS IVS sobre la base.
+  const patItem = liq.items.find((i) => i.concepto === 'BPS_IVS_PATRONAL' && i.itemType === ItemType.APORTE_PATRONAL);
+  const patData = { baseCalculo: base, rate: params.bpsIvsPatronalRate, amount: patronales.bpsIvs, descripcion: 'BPS IVS Patronal sobre aguinaldo' };
+  if (patItem) await prisma.payrollItem.update({ where: { id: patItem.id }, data: patData });
+  else await prisma.payrollItem.create({ data: { liquidationId, employeeId: liq.employeeId, itemType: ItemType.APORTE_PATRONAL, concepto: 'BPS_IVS_PATRONAL', ...patData } });
+
   await recalcularTotales(liquidationId);
 }
 
@@ -1298,6 +1344,27 @@ liquidationRouter.patch('/:id/item/:itemId', authenticate, requireRole(UserRole.
       });
       await recalcularLiquidacion(liquidation.id);
       res.json({ message: 'Concepto actualizado' });
+      return;
+    }
+
+    // AGUINALDO editable: el usuario puede fijar el importe del aguinaldo a mano
+    // (override). Se marca la línea como MANUAL (aguinaldoManual) para que el
+    // recálculo RESPETE ese importe y NO lo vuelva a derivar de las mensuales;
+    // los descuentos se recomputan sobre el importe cargado.
+    if (item.concepto === 'AGUINALDO' && data.monto !== undefined) {
+      const centesimos = BigInt(Math.round(data.monto * 100));
+      const detActual = (item.calculationDetail && typeof item.calculationDetail === 'object') ? item.calculationDetail as Record<string, unknown> : {};
+      await prisma.payrollItem.update({
+        where: { id: item.id },
+        data: {
+          descripcion: data.descripcion ?? item.descripcion,
+          amount: centesimos,
+          baseCalculo: centesimos,
+          calculationDetail: { ...detActual, aguinaldoManual: true } as unknown as Prisma.InputJsonValue,
+        },
+      });
+      await recalcularLiquidacion(liquidation.id);
+      res.json({ message: 'Importe del aguinaldo actualizado (manual); descuentos recalculados.' });
       return;
     }
 
