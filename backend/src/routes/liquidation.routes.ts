@@ -641,6 +641,43 @@ async function recalcularTotales(liquidationId: string): Promise<void> {
   });
 }
 
+// Recalcular un AGUINALDO re-derivando la BASE desde las mensuales ACTUALES del
+// semestre (Total de Haberes / 12), en vez de quedarse con la base congelada al
+// generarlo. Recomputa los descuentos estándar (jubilatorio topeado a la mitad,
+// FONASA 3%, FRL, IRPF) sobre esa base y CONSERVA los conceptos manuales (ajustes,
+// retención judicial, viáticos, etc.). Solo re-deriva en BORRADOR; si está
+// confirmado o no hay mensuales en el semestre, solo re-suma los totales.
+async function recalcularAguinaldoInterna(liquidationId: string): Promise<void> {
+  const liq = await prisma.liquidation.findUnique({ where: { id: liquidationId }, include: { items: true } });
+  if (!liq) return;
+  if (liq.status !== LiquidationStatus.BORRADOR) { await recalcularTotales(liquidationId); return; }
+  const { mesesConsiderados } = await calcularAguinaldoBrutoSemestre(liq.employeeId, liq.year, liq.month);
+  if (mesesConsiderados === 0) { await recalcularTotales(liquidationId); return; }
+  // Conceptos ESTÁNDAR que recalcula el aguinaldo; el resto son manuales y se conservan.
+  const ESTANDAR = new Set(['AGUINALDO', 'BPS_JUBILATORIO', 'FONASA', 'FONASA_ADICIONAL', 'FRL', 'IRPF', 'BPS_IVS_PATRONAL']);
+  const manuales = liq.items.filter((i) => !ESTANDAR.has(i.concepto));
+  // Re-derivar la base desde las mensuales y recomputar los descuentos estándar
+  // (borra y recrea solo los estándar vía el servicio de aguinaldo).
+  await calcularAguinaldo({ employeeId: liq.employeeId, periodId: liq.periodId, year: liq.year, month: liq.month });
+  // Re-insertar los conceptos manuales que el servicio borró, y re-sumar totales.
+  if (manuales.length) {
+    await prisma.payrollItem.createMany({
+      data: manuales.map((m) => ({
+        liquidationId,
+        employeeId: m.employeeId,
+        itemType: m.itemType,
+        concepto: m.concepto,
+        descripcion: m.descripcion,
+        baseCalculo: m.baseCalculo,
+        rate: m.rate,
+        amount: m.amount,
+        calculationDetail: (m.calculationDetail ?? Prisma.DbNull) as Prisma.InputJsonValue,
+      })),
+    });
+  }
+  await recalcularTotales(liquidationId);
+}
+
 // Conceptos HABER que NO entran a la base de aportes (no gravados).
 const HABER_NO_GRAVADO = new Set(['SALARIO_VACACIONAL', 'AJUSTE_NO_GRAVADO', 'REINTEGRO_GASTOS', 'VIATICOS']);
 
@@ -745,6 +782,11 @@ async function recalcularLiquidacionInterna(liquidationId: string): Promise<void
   // Liquidación FINAL: recalcular los descuentos sobre la base gravada actual
   // (aguinaldo por egreso editable). Los demás tipos solo re-suman totales.
   if (liq.type === LiquidationType.LIQUIDACION_FINAL) { await recalcularFinalInterna(liquidationId); return; }
+  // AGUINALDO: re-derivar la BASE desde las mensuales ACTUALES del semestre (no
+  // quedarse con la base congelada al generarlo), igual que la mensual re-deriva su
+  // base gravada. Así, si se corrigen las mensuales, al recalcular el aguinaldo toma
+  // el Total de Haberes actualizado y recomputa los descuentos.
+  if (liq.type === LiquidationType.AGUINALDO) { await recalcularAguinaldoInterna(liquidationId); return; }
   if (liq.type !== LiquidationType.MENSUAL) { await recalcularTotales(liquidationId); return; }
 
   // Liquidación de TITULAR unipersonal (sueldo ficto): los aportes son los del
