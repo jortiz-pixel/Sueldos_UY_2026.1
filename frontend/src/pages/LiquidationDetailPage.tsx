@@ -479,6 +479,7 @@ export default function LiquidationDetailPage() {
   // Salario vacacional a gozar (liquidación LICENCIA / especial).
   const [vacDias, setVacDias] = useState('');
   const [vacDiasAnioAnt, setVacDiasAnioAnt] = useState(''); // días licencia año anterior no gozados (final)
+  const [anioAntResuelto, setAnioAntResuelto] = useState(false); // ya se respondió la pregunta del año anterior
   const [vacAnticipar, setVacAnticipar] = useState(false);
 
   // Salario vacacional: días que le CORRESPONDEN / DISPONIBLES, para prellenar
@@ -926,6 +927,32 @@ export default function LiquidationDetailPage() {
           <p className="text-sm font-semibold text-gray-800 flex items-center gap-2">
             <RefreshCw size={16} className="text-blue-500" /> Licencia por egreso — días a pagar
           </p>
+          {/* Pregunta: días pendientes del año anterior (sobre todo si no hay
+              historial en el sistema y por eso el saldo viene en 0). */}
+          {(() => {
+            const hayLineaAnioAnt = !!liq.items?.some((i) => i.concepto === 'LICENCIA_PENDIENTE');
+            const yaCargado = hayLineaAnioAnt || Number(vacDiasAnioAnt) > 0;
+            if (yaCargado || anioAntResuelto) return null;
+            return (
+              <div className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2.5 text-sm text-amber-900 space-y-2">
+                <div className="font-semibold">¿La persona tiene días de licencia del AÑO ANTERIOR sin gozar?</div>
+                <div className="text-[12px] text-amber-800">
+                  {vacInfo && vacInfo.diasAnioAnterior > 0
+                    ? <>El sistema tiene <b>{vacInfo.diasAnioAnterior}</b> día(s) pendientes del año anterior. Si corresponde pagarlos, cargalos en el campo de abajo.</>
+                    : <>El sistema no tiene historial previo de esta persona, así que no los puede calcular solo. Si le quedaron días del año anterior, cargalos en <b>«Días licencia año anterior no gozados»</b> para incluirlos en la liquidación.</>}
+                </div>
+                <div className="flex gap-2">
+                  <button
+                    onClick={() => {
+                      setAnioAntResuelto(true);
+                      if (vacInfo && vacInfo.diasAnioAnterior > 0) onVacDiasAnioAntChange(String(vacInfo.diasAnioAnterior));
+                    }}
+                    className="btn-primary btn-sm">Sí, tiene días</button>
+                  <button onClick={() => setAnioAntResuelto(true)} className="btn-secondary btn-sm">No tiene</button>
+                </div>
+              </div>
+            );
+          })()}
           <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
             <div>
               <label className="form-label">Días de licencia a pagar (año en curso)</label>
