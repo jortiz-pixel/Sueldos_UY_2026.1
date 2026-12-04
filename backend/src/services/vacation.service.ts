@@ -632,3 +632,79 @@ export async function calcularLiquidacionFinal(
     mesesIndemnizacion,
   };
 }
+
+// Agrega a una liquidación FINAL las INCIDENCIAS del IPD (aguinaldo/licencia/
+// salario vacacional sobre la indemnización) que FALTEN. Idempotente: si ya
+// existen no hace nada. Sirve para que, al RECALCULAR una final vieja (generada
+// antes de que existieran las incidencias), aparezcan sin tener que borrar y
+// volver a generar. No toca ninguna otra partida. Fórmulas idénticas a las de
+// `calcularLiquidacionFinal` (validadas contra GNS, recibo Rosell).
+export async function agregarIncidenciasIpdFaltantes(liquidationId: string): Promise<boolean> {
+  const liq = await prisma.liquidation.findUnique({
+    where: { id: liquidationId },
+    include: { items: true, period: true },
+  });
+  if (!liq || liq.type !== LiquidationType.LIQUIDACION_FINAL) return false;
+  if (liq.status !== LiquidationStatus.BORRADOR) return false;
+
+  const indem = liq.items.find((i) => i.concepto === 'INDEMNIZACION');
+  const salarioBase = indem?.baseCalculo ?? 0n;
+  if (!indem || indem.amount <= 0n || salarioBase <= 0n) return false; // sin IPD, no hay incidencias
+
+  const det = indem.calculationDetail as { mesesIndemnizacion?: number; antiguedadAnios?: number } | null;
+  const meses = det?.mesesIndemnizacion ?? Number(indem.amount / salarioBase);
+  if (meses <= 0) return false;
+
+  const companyId = liq.period?.companyId ?? undefined;
+  const asOf = new Date(liq.year, liq.month - 1, 1);
+  const params = await parametersService.getPayrollParameters(asOf);
+  const employee = await prisma.employee.findUnique({ where: { id: liq.employeeId } });
+  const antiguedadAnios = det?.antiguedadAnios
+    ?? (employee ? Math.floor(calcularAntiguedadMeses(employee.fechaIngreso, asOf) / 12) : 0);
+  const diasLicAnuales = diasLicenciaCorrespondientes(antiguedadAnios);
+  const jornalNominal = multiplyFraction(salarioBase, 1, 30);
+  const jornalTxt = (Number(jornalNominal) / 100).toFixed(2);
+
+  const bseRate = companyId
+    ? ((await prisma.company.findUnique({ where: { id: companyId }, select: { bseRate: true } }))?.bseRate ?? 0)
+    : 0;
+  const contrato = await resolverContratoVigente(liq.employeeId, asOf, companyId);
+  const cargasVac = fonasaCargasDeSeguroSalud(contrato?.seguroSalud);
+  const { base: baseVac } = await baseVacacionalPromedio(liq.employeeId, liq.year, liq.month, companyId, salarioBase);
+  const aportesVac = calcularAportesObreros({
+    salarioNominal: baseVac,
+    hijosACargo: cargasVac ? (cargasVac.hijos ? 1 : 0) : (employee?.hijosACargo ?? 0),
+    conyugeACargo: cargasVac ? cargasVac.conyuge : (employee?.conyugeACargo ?? false),
+    params, bseRateEmpresa: bseRate,
+  });
+  const jornalLiquidoSV = multiplyFraction(maxBigInt(0n, baseVac - aportesVac.total), 1, 30);
+  const jornalLiquidoSVTxt = (Number(jornalLiquidoSV) / 100).toFixed(2);
+
+  const trunc2 = (n: number) => Math.floor(n * 100) / 100;
+  const dias = trunc2((diasLicAnuales * meses) / 12);
+  const diasTxt = dias.toFixed(2);
+
+  const partidas = [
+    { concepto: 'INC_IPD_AGUINALDO', descripcion: `Inc. IPD en Aguin. ${meses} x ${(Number(salarioBase) / 12 / 100).toFixed(2)}`,
+      baseCalculo: salarioBase, amount: BigInt(Math.round((Number(salarioBase) * meses) / 12)), detail: { incidenciaIpd: true, exento: true, mesesIndemnizacion: meses } },
+    { concepto: 'INC_IPD_LICENCIA', descripcion: `Inc. IPD en Licencia ${diasTxt} x ${jornalTxt}`,
+      baseCalculo: jornalNominal, amount: BigInt(Math.round(Number(jornalNominal) * dias)), detail: { incidenciaIpd: true, exento: true, dias } },
+    { concepto: 'INC_IPD_SV', descripcion: `Inc. IPD en S. V. ${diasTxt} x ${jornalLiquidoSVTxt}`,
+      baseCalculo: jornalLiquidoSV, amount: BigInt(Math.round(Number(jornalLiquidoSV) * dias)), detail: { incidenciaIpd: true, exento: true, dias } },
+  ];
+
+  let agregado = false;
+  for (const p of partidas) {
+    if (p.amount <= 0n) continue;
+    if (liq.items.some((i) => i.concepto === p.concepto)) continue; // ya existe → no duplicar
+    await prisma.payrollItem.create({
+      data: {
+        liquidationId, employeeId: liq.employeeId, itemType: ItemType.HABER,
+        concepto: p.concepto, descripcion: p.descripcion, baseCalculo: p.baseCalculo, rate: null,
+        amount: p.amount, calculationDetail: p.detail as unknown as Prisma.InputJsonValue,
+      },
+    });
+    agregado = true;
+  }
+  return agregado;
+}

@@ -9,7 +9,7 @@ import { generarLiquidacionMensual, confirmarLiquidacion, valorJornalFalta, calc
 import { esMiCasaSA, grupoConsejoDeEmpresa, TIPO_APORTE_CONSTRUCCION } from '../services/construccion.service';
 import { applyRate, divRoundHalfUp } from '../utils/money';
 import { calcularAguinaldo, calcularAguinaldoBrutoSemestre } from '../services/aguinaldo.service';
-import { calcularLiquidacionLicencia, calcularLiquidacionFinal } from '../services/vacation.service';
+import { calcularLiquidacionLicencia, calcularLiquidacionFinal, agregarIncidenciasIpdFaltantes } from '../services/vacation.service';
 import { calcularAportesObreros, calcularAportesPatronales, fonasaCargasDeSeguroSalud } from '../services/bps.service';
 import { resolverContratoEnMes } from '../services/contract.service';
 import { recordAudit } from '../services/audit.service';
@@ -1269,6 +1269,7 @@ liquidationRouter.delete('/:id/item/:itemId', authenticate, requireRole(UserRole
     // faltas (FALTAS). Los aportes legales se recalculan, no se borran.
     const detManual = item.calculationDetail as { egresoManual?: boolean } | null | undefined;
     const esManual = item.concepto.startsWith('AJUSTE')
+      || item.concepto.startsWith('INC_IPD') // incidencias del IPD: editables/eliminables
       || detManual?.egresoManual === true
       || ['FALTAS', 'HORAS_TARDE', 'DESCANSO_TRABAJADO', 'REINTEGRO_GASTOS', 'PRIMA_ANTIGUEDAD', 'RETENCION_JUDICIAL', 'VIATICOS', 'VIATICOS_GRAVADOS'].includes(item.concepto);
     if (!esManual) {
@@ -1430,6 +1431,13 @@ liquidationRouter.post('/:id/recalcular', authenticate, requireRole(UserRole.ADM
     await assertLiquidationAccess(req, req.params.id);
     if (liquidation.status !== LiquidationStatus.BORRADOR) {
       throw new AppError(409, 'Solo se puede recalcular en BORRADOR. Desconfirmá primero.');
+    }
+    // En una liquidación FINAL, el botón "Recalcular" DETECTA y agrega las
+    // incidencias del IPD que falten (finales generadas antes de que existieran),
+    // sin tener que borrar y volver a generar. Idempotente; no re-crea las que el
+    // usuario haya borrado a mano salvo que vuelva a apretar Recalcular.
+    if (liquidation.type === LiquidationType.LIQUIDACION_FINAL) {
+      await agregarIncidenciasIpdFaltantes(req.params.id);
     }
     await recalcularLiquidacion(req.params.id);
     // Recalcular el titular del mes: si cambió la materia gravada de un

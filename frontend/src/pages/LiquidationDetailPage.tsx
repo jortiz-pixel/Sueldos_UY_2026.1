@@ -31,7 +31,7 @@ function ItemRow({ item, editable, onEdit, onDelete }: {
   // mano): se pueden editar y eliminar. Las partidas de egreso del cálculo
   // automático de la final NO llevan el flag, así que no se tocan desde acá.
   const egresoManual = (item.calculationDetail as { egresoManual?: boolean } | null | undefined)?.egresoManual === true;
-  const manual = item.concepto.startsWith('AJUSTE') || egresoManual || ['FALTAS', 'HORAS_TARDE', 'DESCANSO_TRABAJADO', 'REINTEGRO_GASTOS', 'PRIMA_ANTIGUEDAD', 'RETENCION_JUDICIAL', 'VIATICOS', 'VIATICOS_GRAVADOS'].includes(item.concepto);
+  const manual = item.concepto.startsWith('AJUSTE') || item.concepto.startsWith('INC_IPD') || egresoManual || ['FALTAS', 'HORAS_TARDE', 'DESCANSO_TRABAJADO', 'REINTEGRO_GASTOS', 'PRIMA_ANTIGUEDAD', 'RETENCION_JUDICIAL', 'VIATICOS', 'VIATICOS_GRAVADOS'].includes(item.concepto);
   // FALTAS / HORAS TARDES / DESCANSOS: se editan por CANTIDAD y el monto se
   // recalcula solo (unidad × cantidad). La unidad (jornal, u hora = jornal/8)
   // se lee de la descripción "N x unidad" que guardó el servidor.
