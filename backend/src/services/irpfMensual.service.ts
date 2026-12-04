@@ -102,18 +102,47 @@ export async function recalcularIrpfMensual(
       }).retencionMensual
     : 0n;
 
-  // Reparto PROPORCIONAL por renta gravada, con el resto de redondeo al mayor.
+  // Reparto del IRPF ORDINARIO del mes (estilo GNS): el impuesto se CONCENTRA en
+  // los recibos que "llevan" la retención —MENSUAL y LIQUIDACIÓN FINAL—, aunque la
+  // renta de los recibos de LICENCIA (salario vacacional) SÍ integre la base del
+  // mes. Es decir: el salario vacacional es EXENTO de aportes pero GRAVADO por
+  // IRPF; su renta se suma a la base y el impuesto resultante se cobra ENTERO en
+  // la mensualidad (el recibo de vacacional queda en 0), tal como lo hace GNS
+  // (validado contra José Luis Bermúdez, MI CASA SA, 11/2026: mensual 293,70 sobre
+  // computable 66.157,35 = 51.362,34 del mes + 14.796,42 del vacacional).
+  // Si en el mes no hubiera mensual ni final, se reparte entre todos los recibos
+  // para no perder la retención.
+  const esDestinatario = (t: LiquidationType) =>
+    t === LiquidationType.MENSUAL || t === LiquidationType.LIQUIDACION_FINAL;
+  const hayDestinatario = filas.some((f) => esDestinatario(f.liq.type));
+  const participa = (t: LiquidationType) => !hayDestinatario || esDestinatario(t);
+  const rentaDestinatarios = filas.reduce(
+    (s, f) => s + (participa(f.liq.type) ? f.rentaIrpf : 0n), 0n);
+
+  // Base IRPF que REPRESENTA cada recibo (para el "Monto computable IRPF" del
+  // recibo): el destinatario muestra su parte de la base TOTAL del mes (así la
+  // mensualidad exhibe 66.157,35, no solo 51.362,34); los no destinatarios
+  // (vacacional) muestran su propia renta aunque su IRPF vaya en 0.
   let asignado = 0n;
   const shares = filas.map((f) => {
-    const share = rentaTotal > 0n ? (irpfOrdinarioMes * f.rentaIrpf) / rentaTotal : 0n;
+    const share = participa(f.liq.type) && rentaDestinatarios > 0n
+      ? (irpfOrdinarioMes * f.rentaIrpf) / rentaDestinatarios
+      : 0n;
     asignado += share;
     return share;
   });
+  const baseRecibo = filas.map((f) =>
+    participa(f.liq.type) && rentaDestinatarios > 0n
+      ? (rentaTotal * f.rentaIrpf) / rentaDestinatarios
+      : f.rentaIrpf);
+  // Resto de redondeo al destinatario de mayor renta.
   const resto = irpfOrdinarioMes - asignado;
   if (resto > 0n && filas.length > 0) {
-    let idx = 0;
-    for (let i = 1; i < filas.length; i++) if (filas[i].rentaIrpf > filas[idx].rentaIrpf) idx = i;
-    shares[idx] += resto;
+    let idx = -1;
+    for (let i = 0; i < filas.length; i++) {
+      if (participa(filas[i].liq.type) && (idx < 0 || filas[i].rentaIrpf > filas[idx].rentaIrpf)) idx = i;
+    }
+    if (idx >= 0) shares[idx] += resto;
   }
 
   // Aplicar a cada recibo: IRPF = parte ordinaria + IRPF del aguinaldo propio.
@@ -121,10 +150,11 @@ export async function recalcularIrpfMensual(
     const f = filas[i];
     const nuevoIrpf = shares[i] + f.irpfAguinaldo;
     const detalle = {
-      metodo: 'IRPF mensual acumulado (proporcional)',
+      metodo: 'IRPF mensual acumulado (concentrado en mensual/final, estilo GNS)',
       rentaMesIrpf: rentaTotal.toString(),
       irpfOrdinarioMes: irpfOrdinarioMes.toString(),
       rentaRecibo: f.rentaIrpf.toString(),
+      baseComputableRecibo: baseRecibo[i].toString(),
       parteOrdinaria: shares[i].toString(),
       irpfAguinaldo: f.irpfAguinaldo.toString(),
     } as unknown as Prisma.InputJsonValue;
@@ -132,13 +162,13 @@ export async function recalcularIrpfMensual(
     if (f.irpfItemId) {
       await prisma.payrollItem.update({
         where: { id: f.irpfItemId },
-        data: { amount: nuevoIrpf, baseCalculo: f.rentaIrpf, calculationDetail: detalle },
+        data: { amount: nuevoIrpf, baseCalculo: baseRecibo[i], calculationDetail: detalle },
       });
     } else {
       await prisma.payrollItem.create({
         data: {
           liquidationId: f.liq.id, employeeId, itemType: ItemType.DESCUENTO_OBRERO,
-          concepto: 'IRPF', descripcion: 'IRPF', baseCalculo: f.rentaIrpf, rate: null,
+          concepto: 'IRPF', descripcion: 'IRPF', baseCalculo: baseRecibo[i], rate: null,
           amount: nuevoIrpf, calculationDetail: detalle,
         },
       });

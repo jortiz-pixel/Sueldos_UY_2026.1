@@ -153,6 +153,10 @@ export function generateReciboPDF(
 
     // Base gravada (la que usan los aportes): la baseCalculo del BPS/FONASA.
     const baseAporte = descuentosRaw.find((d) => d.concepto === 'BPS_JUBILATORIO' || d.concepto === 'FONASA')?.baseCalculo ?? liquidation.totalHaberes;
+    // Base COMPUTABLE de IRPF: la del ítem IRPF (incluye la renta del salario
+    // vacacional del mes volcada en la mensualidad, criterio GNS). Si no hay ítem
+    // IRPF, cae a la base de aportes.
+    const baseIrpf = descuentosRaw.find((d) => d.concepto === 'IRPF')?.baseCalculo ?? baseAporte;
 
     // Construir las filas de descuentos al estilo GNS (FONASA dividido en
     // "Seguro x Enfermedad" 3% + "Adic. Sist. Nac. Int. de Salud").
@@ -342,7 +346,7 @@ export function generateReciboPDF(
 
       // Bloque IRPF + neto
       doc.font('Helvetica').fontSize(6.5).fillColor('#000');
-      doc.text(`Total Gravado: $ ${fmt(baseAporte)}    ·    Monto computable IRPF: ${fmt(baseAporte)}    ·    Tipo IRPF: adelanto de mes ${MESES[liquidation.month]}-${String(liquidation.year).slice(-2)}`, X0 + 4, y, { width: Wt - 8 });
+      doc.text(`Total Gravado: $ ${fmt(baseAporte)}    ·    Monto computable IRPF: ${fmt(baseIrpf)}    ·    Tipo IRPF: adelanto de mes ${MESES[liquidation.month]}-${String(liquidation.year).slice(-2)}`, X0 + 4, y, { width: Wt - 8 });
       y += 14;
 
       // Líquido a cobrar
