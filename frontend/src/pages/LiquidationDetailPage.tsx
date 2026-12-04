@@ -27,8 +27,11 @@ function ItemRow({ item, editable, onEdit, onDelete }: {
   onEdit?: (itemId: string, data: { descripcion?: string; monto?: number; cantidad?: number; base?: number; porcentaje?: number }) => void;
   onDelete?: (id: string) => void;
 }) {
-  // Conceptos agregados a mano (ajustes y faltas): se pueden editar y eliminar.
-  const manual = item.concepto.startsWith('AJUSTE') || ['FALTAS', 'HORAS_TARDE', 'DESCANSO_TRABAJADO', 'REINTEGRO_GASTOS', 'PRIMA_ANTIGUEDAD', 'RETENCION_JUDICIAL', 'VIATICOS', 'VIATICOS_GRAVADOS'].includes(item.concepto);
+  // Conceptos agregados a mano (ajustes, faltas y partidas de egreso cargadas a
+  // mano): se pueden editar y eliminar. Las partidas de egreso del cálculo
+  // automático de la final NO llevan el flag, así que no se tocan desde acá.
+  const egresoManual = (item.calculationDetail as { egresoManual?: boolean } | null | undefined)?.egresoManual === true;
+  const manual = item.concepto.startsWith('AJUSTE') || egresoManual || ['FALTAS', 'HORAS_TARDE', 'DESCANSO_TRABAJADO', 'REINTEGRO_GASTOS', 'PRIMA_ANTIGUEDAD', 'RETENCION_JUDICIAL', 'VIATICOS', 'VIATICOS_GRAVADOS'].includes(item.concepto);
   // FALTAS / HORAS TARDES / DESCANSOS: se editan por CANTIDAD y el monto se
   // recalcula solo (unidad × cantidad). La unidad (jornal, u hora = jornal/8)
   // se lee de la descripción "N x unidad" que guardó el servidor.

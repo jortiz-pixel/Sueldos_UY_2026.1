@@ -927,7 +927,10 @@ async function recalcularLiquidacionInterna(liquidationId: string): Promise<void
     // nominal sobre el que se calculan los aportes (aunque el catálogo la marque
     // como no gravada, porque ahí figura del lado de los descuentos).
     if (it.concepto === 'FALTAS' || it.concepto === 'HORAS_TARDE') gravado = true;
-    else if (HABER_NO_GRAVADO.has(it.concepto)) gravado = false;
+    // Exentos de aportes (CESS): no gravados del laudo/manuales + partidas de
+    // EGRESO (indemnización, licencia no gozada / del año anterior, preaviso),
+    // tanto las del cálculo automático de la final como las cargadas a mano.
+    else if (HABER_NO_GRAVADO.has(it.concepto) || FINAL_HABER_EXENTO.has(it.concepto)) gravado = false;
     else if (gravadoPorCodigo.has(it.concepto)) gravado = gravadoPorCodigo.get(it.concepto)!;
     else gravado = true;
     if (gravado) baseGravada += it.amount;
@@ -1173,6 +1176,22 @@ liquidationRouter.post('/:id/item', authenticate, requireRole(UserRole.ADMIN, Us
     const esViatico = data.itemType === 'HABER' && /vi[aá]ticos?/i.test(data.descripcion);
     const esViaticoGravado = esViatico && /grav/i.test(data.descripcion);
 
+    // CONCEPTOS DE EGRESO cargados A MANO (cuando no vienen del cálculo
+    // automático de la liquidación final: migración de un cliente, o la licencia
+    // no gozada del AÑO ANTERIOR que el cálculo del año en curso no incluye).
+    // Mantienen EL MISMO tratamiento que en la final:
+    //  · Licencia no gozada (del año o del año anterior) → EXENTA de aportes,
+    //    GRAVADA por IRPF, se declara en la nómina bajo codBps 5.
+    //  · Salario vacacional por egreso → EXENTO de aportes, GRAVADO IRPF (nómina 41).
+    //  · Indemnización por despido (IPD) → EXENTA de aportes y de IRPF, no se declara.
+    // El monto se carga a mano; el motor NO lo pisa (son partidas manuales).
+    const esEgreso = data.itemType === 'HABER';
+    const esLicPendiente = esEgreso && /licencia/i.test(data.descripcion) && /(a[nñ]o\s+anterior|anterior|pendiente)/i.test(data.descripcion);
+    const esLicNoGozada = esEgreso && !esLicPendiente && /licencia.*no\s*gozad/i.test(data.descripcion);
+    const esSalVacEgreso = esEgreso && /vacacional/i.test(data.descripcion);
+    const esIndemnizacion = esEgreso && /indemnizaci[oó]n/i.test(data.descripcion);
+    const esEgresoManual = esLicPendiente || esLicNoGozada || esSalVacEgreso || esIndemnizacion;
+
     // Importe del ítem. Para faltas u horas tardes con cantidad, se calcula
     // automáticamente: falta = un jornal (mensual: nominal/30 · jornalero: el
     // jornal) × cantidad; hora tarde = jornal ÷ 8 × cantidad.
@@ -1202,20 +1221,28 @@ liquidationRouter.post('/:id/item', authenticate, requireRole(UserRole.ADMIN, Us
     // Un haber manual es gravado por defecto (entra al imponible). Si se marca
     // como no gravado, se etiqueta para excluirlo de la base de aportes.
     const noGravado = data.itemType === 'HABER' && data.gravado === false;
+    const conceptoFinal = esFalta ? 'FALTAS'
+      : esHorasTarde ? 'HORAS_TARDE'
+      : esDescansoTrabajado ? 'DESCANSO_TRABAJADO'
+      : esLicPendiente ? 'LICENCIA_PENDIENTE'
+      : esLicNoGozada ? 'LICENCIA_NO_GOZADA'
+      : esSalVacEgreso ? 'SALARIO_VACACIONAL'
+      : esIndemnizacion ? 'INDEMNIZACION'
+      : esReintegro ? 'REINTEGRO_GASTOS'
+      : esViaticoGravado ? 'VIATICOS_GRAVADOS'
+      : esViatico ? 'VIATICOS'
+      : (noGravado ? 'AJUSTE_NO_GRAVADO' : 'AJUSTE');
     await prisma.payrollItem.create({
       data: {
         liquidationId: liquidation.id,
         employeeId: liquidation.employeeId,
         itemType: (esFalta || esHorasTarde) ? ItemType.HABER : data.itemType,
-        concepto: esFalta ? 'FALTAS'
-          : esHorasTarde ? 'HORAS_TARDE'
-          : esDescansoTrabajado ? 'DESCANSO_TRABAJADO'
-          : esReintegro ? 'REINTEGRO_GASTOS'
-          : esViaticoGravado ? 'VIATICOS_GRAVADOS'
-          : esViatico ? 'VIATICOS'
-          : (noGravado ? 'AJUSTE_NO_GRAVADO' : 'AJUSTE'),
+        concepto: conceptoFinal,
         descripcion: descripcionFinal,
         amount: (esFalta || esHorasTarde) ? -centesimos : centesimos, // faltas y horas tardes siempre restan
+        // Marca las partidas de egreso cargadas a mano, para poder editarlas/
+        // quitarlas sin confundirlas con las del cálculo automático de la final.
+        ...(esEgresoManual ? { calculationDetail: { egresoManual: true } as unknown as Prisma.InputJsonValue } : {}),
       },
     });
     await recalcularLiquidacion(liquidation.id);
@@ -1236,7 +1263,10 @@ liquidationRouter.delete('/:id/item/:itemId', authenticate, requireRole(UserRole
     if (!item || item.liquidationId !== liquidation.id) throw new NotFoundError('Concepto');
     // Solo los conceptos agregados a mano: ajustes (AJUSTE/AJUSTE_NO_GRAVADO) y
     // faltas (FALTAS). Los aportes legales se recalculan, no se borran.
-    const esManual = item.concepto.startsWith('AJUSTE') || ['FALTAS', 'HORAS_TARDE', 'DESCANSO_TRABAJADO', 'REINTEGRO_GASTOS', 'PRIMA_ANTIGUEDAD', 'RETENCION_JUDICIAL', 'VIATICOS', 'VIATICOS_GRAVADOS'].includes(item.concepto);
+    const detManual = item.calculationDetail as { egresoManual?: boolean } | null | undefined;
+    const esManual = item.concepto.startsWith('AJUSTE')
+      || detManual?.egresoManual === true
+      || ['FALTAS', 'HORAS_TARDE', 'DESCANSO_TRABAJADO', 'REINTEGRO_GASTOS', 'PRIMA_ANTIGUEDAD', 'RETENCION_JUDICIAL', 'VIATICOS', 'VIATICOS_GRAVADOS'].includes(item.concepto);
     if (!esManual) {
       throw new AppError(409, 'Solo se pueden quitar los conceptos agregados manualmente');
     }
