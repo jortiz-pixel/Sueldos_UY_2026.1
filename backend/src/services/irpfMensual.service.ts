@@ -32,6 +32,9 @@ const IRPF_EXENTO = new Set([
   'REINTEGRO_GASTOS', // no gravado
   'VIATICOS',         // no gravado (VIATICOS_GRAVADOS sí integra)
   'AJUSTE_NO_GRAVADO',
+  // Incidencias del IPD (aguinaldo/licencia/salario vacacional sobre la
+  // indemnización): integran el complejo indemnizatorio → exentas de IRPF.
+  'INC_IPD_AGUINALDO', 'INC_IPD_LICENCIA', 'INC_IPD_SV',
 ]);
 
 type ItemLite = { concepto: string; itemType: ItemType; amount: bigint };

@@ -325,6 +325,7 @@ export async function calcularLiquidacionFinal(
   // vacacional por egreso (ambos EXENTOS en la liquidación final).
   const jornalNominal = multiplyFraction(salarioBase, 1, 30);
   const jornalTxt = (Number(jornalNominal) / 100).toFixed(2);
+  const jornalBaseTxt = (Number(salarioBase) / 100).toFixed(2); // sueldo mensual (base del IPD)
 
   // Causal de egreso (Tabla 9): solo el DESPIDO (2) genera indemnización (IPD).
   // En Uruguay NO aplica preaviso (no existe esa partida). El retiro voluntario,
@@ -373,7 +374,38 @@ export async function calcularLiquidacionFinal(
     : Math.max(0, trunc2(diasGenerados - diasTomados));
   const diasNoGozadasTxt = diasNoGozadas.toFixed(2);
   const licenciaNoGozada = BigInt(Math.round(Number(jornalNominal) * diasNoGozadas));
-  const salarioVacacionalEgreso = licenciaNoGozada; // por egreso: mismo importe, exento
+
+  // Jornal LÍQUIDO del salario vacacional (criterio GNS, recibo Rosell): promedio
+  // del concepto 1 de las últimas 6 mensualidades (o básico) menos los aportes
+  // personales, /30. El salario vacacional por egreso y la incidencia del IPD en
+  // S.V. usan ESTE jornal (no el nominal) — GNS: 10 x 1.055,11.
+  const cargasVac = fonasaCargasDeSeguroSalud(contrato?.seguroSalud);
+  const { base: baseVac } = await baseVacacionalPromedio(employeeId, year, month, companyId, salarioBase);
+  const aportesVac = calcularAportesObreros({
+    salarioNominal: baseVac,
+    hijosACargo: cargasVac ? (cargasVac.hijos ? 1 : 0) : employee.hijosACargo,
+    conyugeACargo: cargasVac ? cargasVac.conyuge : employee.conyugeACargo,
+    params, bseRateEmpresa: bseRate,
+  });
+  const jornalLiquidoSV = multiplyFraction(maxBigInt(0n, baseVac - aportesVac.total), 1, 30);
+  const jornalLiquidoSVTxt = (Number(jornalLiquidoSV) / 100).toFixed(2);
+  const salarioVacacionalEgreso = BigInt(Math.round(Number(jornalLiquidoSV) * diasNoGozadas)); // EXENTO, jornal líquido
+
+  // INCIDENCIAS DEL IPD (criterio GNS, recibo Rosell): la indemnización, al
+  // representar `mesesIndemnizacion` meses de sueldo, genera a su vez aguinaldo,
+  // licencia y salario vacacional proporcionales. Van EXENTAS de aportes y de
+  // IRPF (integran el complejo indemnizatorio). Solo si hay indemnización (despido).
+  //  · Aguinaldo s/IPD = meses × (sueldo / 12)
+  //  · Licencia s/IPD  = (días licencia/año × meses / 12) × jornal nominal
+  //  · S. Vac. s/IPD   = mismos días × jornal LÍQUIDO del vacacional
+  const incIpdAguinaldo = mesesIndemnizacion > 0
+    ? BigInt(Math.round((Number(salarioBase) * mesesIndemnizacion) / 12)) : 0n;
+  const incIpdAguinaldoUnitTxt = (Number(salarioBase) / 12 / 100).toFixed(2);
+  const diasIncidenciaIpd = mesesIndemnizacion > 0
+    ? trunc2((diasLicenciaAnuales * mesesIndemnizacion) / 12) : 0;
+  const diasIncidenciaIpdTxt = diasIncidenciaIpd.toFixed(2);
+  const incIpdLicencia = BigInt(Math.round(Number(jornalNominal) * diasIncidenciaIpd));
+  const incIpdSV = BigInt(Math.round(Number(jornalLiquidoSV) * diasIncidenciaIpd));
 
   // Aguinaldo por egreso: 1/12 de los haberes de las mensuales del semestre EN
   // CURSO (aún no aguinaldado) hasta el mes de egreso. El aguinaldo del semestre
@@ -413,10 +445,11 @@ export async function calcularLiquidacionFinal(
   const aguinaldoEgreso = multiplyFraction(haberesSemestre, 1, 12);
 
   const totalBruto = indemnizacion + aguinaldoEgreso
-    + licenciaNoGozada + salarioVacacionalEgreso;
+    + licenciaNoGozada + salarioVacacionalEgreso
+    + incIpdAguinaldo + incIpdLicencia + incIpdSV;
 
   // Solo el aguinaldo integra la base de aportes/IRPF. La indemnización, la
-  // licencia no gozada y el salario vacacional van EXENTOS.
+  // licencia no gozada, el salario vacacional y las incidencias del IPD van EXENTOS.
   const baseBpsIrpf = aguinaldoEgreso;
 
   // FONASA adicional según el seguro de salud del contrato (respaldo: empleado).
@@ -496,9 +529,28 @@ export async function calcularLiquidacionFinal(
       // HABERES. Indemnización (IPD) solo por despido; EXENTA. Sin preaviso (no aplica en Uruguay).
       ...(indemnizacion > 0n ? [{
         liquidationId: liquidacion.id, employeeId, itemType: ItemType.HABER,
-        concepto: 'INDEMNIZACION', descripcion: `Indemnización por despido (${mesesIndemnizacion} meses)`,
+        concepto: 'INDEMNIZACION', descripcion: `Indem. Por Desp. ${mesesIndemnizacion} x ${jornalBaseTxt}`,
         baseCalculo: salarioBase, rate: null, amount: indemnizacion,
         calculationDetail: { mesesIndemnizacion, antiguedadAnios } as unknown as Prisma.InputJsonValue,
+      }] : []),
+      // INCIDENCIAS DEL IPD (EXENTAS de aportes e IRPF). Solo con indemnización.
+      ...(incIpdAguinaldo > 0n ? [{
+        liquidationId: liquidacion.id, employeeId, itemType: ItemType.HABER,
+        concepto: 'INC_IPD_AGUINALDO', descripcion: `Inc. IPD en Aguin. ${mesesIndemnizacion} x ${incIpdAguinaldoUnitTxt}`,
+        baseCalculo: salarioBase, rate: null, amount: incIpdAguinaldo,
+        calculationDetail: { incidenciaIpd: true, exento: true, mesesIndemnizacion } as unknown as Prisma.InputJsonValue,
+      }] : []),
+      ...(incIpdLicencia > 0n ? [{
+        liquidationId: liquidacion.id, employeeId, itemType: ItemType.HABER,
+        concepto: 'INC_IPD_LICENCIA', descripcion: `Inc. IPD en Licencia ${diasIncidenciaIpdTxt} x ${jornalTxt}`,
+        baseCalculo: jornalNominal, rate: null, amount: incIpdLicencia,
+        calculationDetail: { incidenciaIpd: true, exento: true, dias: diasIncidenciaIpd } as unknown as Prisma.InputJsonValue,
+      }] : []),
+      ...(incIpdSV > 0n ? [{
+        liquidationId: liquidacion.id, employeeId, itemType: ItemType.HABER,
+        concepto: 'INC_IPD_SV', descripcion: `Inc. IPD en S. V. ${diasIncidenciaIpdTxt} x ${jornalLiquidoSVTxt}`,
+        baseCalculo: jornalLiquidoSV, rate: null, amount: incIpdSV,
+        calculationDetail: { incidenciaIpd: true, exento: true, dias: diasIncidenciaIpd } as unknown as Prisma.InputJsonValue,
       }] : []),
       // Licencia no gozada + salario vacacional por egreso: días × jornal nominal, EXENTOS.
       ...(licenciaNoGozada > 0n ? [{
@@ -509,9 +561,9 @@ export async function calcularLiquidacionFinal(
       }] : []),
       ...(salarioVacacionalEgreso > 0n ? [{
         liquidationId: liquidacion.id, employeeId, itemType: ItemType.HABER,
-        concepto: 'SALARIO_VACACIONAL', descripcion: `Salario Vacacional x Egreso ${diasNoGozadasTxt} x ${jornalTxt}`,
-        baseCalculo: jornalNominal, rate: null, amount: salarioVacacionalEgreso,
-        calculationDetail: { diasNoGozadas, exento: true } as unknown as Prisma.InputJsonValue,
+        concepto: 'SALARIO_VACACIONAL', descripcion: `Salario Vacacional x Egreso ${diasNoGozadasTxt} x ${jornalLiquidoSVTxt}`,
+        baseCalculo: jornalLiquidoSV, rate: null, amount: salarioVacacionalEgreso,
+        calculationDetail: { diasNoGozadas, jornalLiquido: jornalLiquidoSV.toString(), exento: true } as unknown as Prisma.InputJsonValue,
       }] : []),
       // Aguinaldo por egreso (GRAVADO): 1/12 de los haberes del semestre en curso.
       ...(aguinaldoEgreso > 0n ? [{

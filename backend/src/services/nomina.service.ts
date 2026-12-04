@@ -48,6 +48,8 @@ function nombreBps(s: string | null | undefined): string {
 // Concepto BPS (Tabla 15) para un ítem HABER de la liquidación.
 // null = no se declara (partidas indemnizatorias: IPD, preaviso).
 function codigoConceptoBps(concepto: string, codBpsConfigurado?: number | null): number | null {
+  // Incidencias del IPD: exentas, parte del complejo indemnizatorio → NO se declaran.
+  if (concepto.startsWith('INC_IPD')) return null;
   if (concepto.startsWith('AGUINALDO')) return 2;
   if (concepto === 'SALARIO_VACACIONAL') return 41;
   if (concepto === 'LICENCIA_NO_GOZADA' || concepto === 'LICENCIA_PENDIENTE') return 5; // licencia no gozada: gravada IRPF, no CESS

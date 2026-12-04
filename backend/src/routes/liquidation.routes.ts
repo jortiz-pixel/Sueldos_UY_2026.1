@@ -731,7 +731,11 @@ const HABER_NO_GRAVADO = new Set(['SALARIO_VACACIONAL', 'AJUSTE_NO_GRAVADO', 'RE
 // indemnización (IPD), la licencia no gozada y el salario vacacional por egreso
 // van sin descuentos. La ÚNICA partida gravada de la final es el aguinaldo por
 // egreso (más cualquier haber gravado que se agregue a mano).
-const FINAL_HABER_EXENTO = new Set(['INDEMNIZACION', 'LICENCIA_NO_GOZADA', 'LICENCIA_PENDIENTE', 'PREAVISO']);
+const FINAL_HABER_EXENTO = new Set([
+  'INDEMNIZACION', 'LICENCIA_NO_GOZADA', 'LICENCIA_PENDIENTE', 'PREAVISO',
+  // Incidencias del IPD: exentas de aportes (como la indemnización que las genera).
+  'INC_IPD_AGUINALDO', 'INC_IPD_LICENCIA', 'INC_IPD_SV',
+]);
 
 // Recalcula los DESCUENTOS de una LIQUIDACIÓN FINAL sobre su base gravada ACTUAL.
 // Así, al editar el importe del AGUINALDO por egreso, los aportes (jubilatorio con
