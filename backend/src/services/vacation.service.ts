@@ -15,7 +15,7 @@ import {
   calcularAntiguedad,
   calcularAntiguedadMeses,
 } from '../utils/date';
-import { resolverContratoVigente, datosLaboralesEfectivos } from './contract.service';
+import { resolverContratoVigente, resolverContratoEgreso, datosLaboralesEfectivos } from './contract.service';
 import { recalcularIrpfMensual } from './irpfMensual.service';
 import { AppError } from '../middleware/errorHandler';
 
@@ -323,7 +323,9 @@ export async function calcularLiquidacionFinal(
     ? employee.company
     : await prisma.company.findUnique({ where: { id: companyId } });
   const bseRate = company?.bseRate ?? 0;
-  const contrato = await resolverContratoVigente(employeeId, fechaEgreso, companyId);
+  // Contrato del egreso: INCLUYE el contrato inactivo (la baja lo deja inactivo),
+  // para no perder la causal de despido ni el sueldo base al REGENERAR la final.
+  const contrato = await resolverContratoEgreso(employeeId, fechaEgreso, companyId);
   const salarioBase = contrato?.salarioNominal ?? employee.salarioNominal;
 
   const year = fechaEgreso.getFullYear();
@@ -734,7 +736,10 @@ export async function agregarIncidenciasIpdFaltantes(liquidationId: string): Pro
   const bseRate = companyId
     ? ((await prisma.company.findUnique({ where: { id: companyId }, select: { bseRate: true } }))?.bseRate ?? 0)
     : 0;
-  const contrato = await resolverContratoVigente(liq.employeeId, asOf, companyId);
+  // Contrato del egreso (incluye el inactivo tras la baja) para el seguro de salud.
+  const snap = liq.parametersSnapshot as { fechaEgreso?: string } | null;
+  const fechaEgresoRef = snap?.fechaEgreso ? new Date(snap.fechaEgreso) : asOf;
+  const contrato = await resolverContratoEgreso(liq.employeeId, fechaEgresoRef, companyId);
   const cargasVac = fonasaCargasDeSeguroSalud(contrato?.seguroSalud);
   const { base: baseVac } = await baseVacacionalPromedio(liq.employeeId, liq.year, liq.month, companyId, salarioBase);
   const aportesVac = calcularAportesObreros({

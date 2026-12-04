@@ -28,6 +28,31 @@ export async function resolverContratoVigente(employeeId: string, asOfDate: Date
   });
 }
 
+// Resuelve el contrato del EGRESO para la liquidación final. A diferencia de
+// resolverContratoVigente, NO filtra por activo=true: la baja deja el contrato
+// INACTIVO una vez generada la final, pero la final se puede REGENERAR después
+// (editar días, incidencias, etc.) y necesita seguir leyendo el contrato del
+// egreso para no perder la causal de despido (indemnización) ni el sueldo base.
+// Busca el contrato que cubre la fecha de egreso; si hay más de uno, prioriza el
+// que tiene causal de egreso cargada y el más reciente.
+export async function resolverContratoEgreso(employeeId: string, fechaEgreso: Date, companyId?: string) {
+  const contratos = await prisma.contrato.findMany({
+    where: {
+      employeeId,
+      ...(companyId ? { companyId } : {}),
+      vigenciaDesde: { lte: fechaEgreso },
+      AND: [
+        { OR: [{ vigenciaHasta: null }, { vigenciaHasta: { gte: fechaEgreso } }] },
+        { OR: [{ fechaFin: null }, { fechaFin: { gte: fechaEgreso } }] },
+      ],
+    },
+    orderBy: { vigenciaDesde: 'desc' },
+    include: { company: true },
+  });
+  // Primero el que tenga causal de egreso (el del despido/baja); si no, el más reciente.
+  return contratos.find((c) => c.causalEgresoCod != null) ?? contratos[0] ?? null;
+}
+
 /**
  * Resuelve el contrato que SOLAPA el mes (≥1 día vigente), aunque el alta o la
  * baja caigan a mitad de mes. Se usa para liquidar períodos parciales.
