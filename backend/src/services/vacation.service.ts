@@ -87,7 +87,7 @@ export async function vacacionalesDisponibles(
   employeeId: string, year: number, month = 12, companyId?: string,
 ): Promise<{
   diasCorresponden: number; diasTomados: number; diasDisponibles: number;
-  jornalNominal: string; jornalLiquido: string;
+  diasAnioAnterior: number; jornalNominal: string; jornalLiquido: string;
 }> {
   const employee = await prisma.employee.findUnique({ where: { id: employeeId } });
   if (!employee) throw new AppError(404, 'Empleado no encontrado');
@@ -99,6 +99,12 @@ export async function vacacionalesDisponibles(
   const diasCorresponden = accrual?.diasCorresponden ?? correspondenAntiguedad;
   // Solo cuentan los días del salario vacacional CONFIRMADO (borradores/borrados no).
   const diasTomados = await diasVacacionalesTomados(employeeId, year);
+  // Saldo PENDIENTE del año anterior (para prellenar la licencia no gozada del
+  // año anterior en la liquidación final). Si no hay registro, 0.
+  const accrualPrev = await prisma.vacationAccrual.findUnique({
+    where: { employeeId_year: { employeeId, year: year - 1 } },
+  });
+  const diasAnioAnterior = Math.max(0, accrualPrev?.diasPendientes ?? 0);
 
   // Jornal del día (nominal y líquido) con el MISMO criterio que el salario
   // vacacional: base = sueldo básico del contrato vigente; jornal = base/30;
@@ -126,6 +132,7 @@ export async function vacacionalesDisponibles(
 
   return {
     diasCorresponden, diasTomados, diasDisponibles: Math.max(0, diasCorresponden - diasTomados),
+    diasAnioAnterior,
     jornalNominal: jornalNominal.toString(), jornalLiquido: jornalLiquido.toString(),
   };
 }
@@ -299,6 +306,7 @@ export async function calcularLiquidacionFinal(
   userId?: string,
   companyIdParam?: string,
   diasLicenciaOverride?: number, // días de licencia a pagar (edita el automático)
+  diasAnioAnteriorOverride?: number, // días de licencia del AÑO ANTERIOR no gozados
 ) {
   const params = await parametersService.getPayrollParameters(fechaEgreso);
 
@@ -391,6 +399,19 @@ export async function calcularLiquidacionFinal(
   const jornalLiquidoSV = multiplyFraction(maxBigInt(0n, baseVac - aportesVac.total), 1, 30);
   const jornalLiquidoSVTxt = (Number(jornalLiquidoSV) / 100).toFixed(2);
 
+  // LICENCIA DEL AÑO ANTERIOR no gozada (saldo arrastrado): se paga en la final
+  // como licencia no gozada + salario vacacional del año anterior. Los días se
+  // toman del override (campo editable en la pantalla) o, si no viene, del saldo
+  // PENDIENTE del año previo que lleva el sistema (VacationAccrual). Se liquidan
+  // con el jornal ACTUAL (criterio acordado). Gravados IRPF, exentos de aportes.
+  const accrualPrev = await prisma.vacationAccrual.findUnique({
+    where: { employeeId_year: { employeeId, year: year - 1 } },
+  });
+  const diasAnioAnterior = Math.max(0, trunc2(diasAnioAnteriorOverride ?? accrualPrev?.diasPendientes ?? 0));
+  const diasAnioAnteriorTxt = diasAnioAnterior.toFixed(2);
+  const licAnioAnterior = BigInt(Math.round(Number(jornalNominal) * diasAnioAnterior));
+  const svAnioAnterior = BigInt(Math.round(Number(jornalLiquidoSV) * diasAnioAnterior));
+
   // INCIDENCIAS DEL IPD (criterio GNS, recibo Rosell): la indemnización, al
   // representar `mesesIndemnizacion` meses de sueldo, genera a su vez aguinaldo,
   // licencia y salario vacacional proporcionales. Van EXENTAS de aportes y de
@@ -446,7 +467,8 @@ export async function calcularLiquidacionFinal(
 
   const totalBruto = indemnizacion + aguinaldoEgreso
     + licenciaNoGozada + salarioVacacionalEgreso
-    + incIpdAguinaldo + incIpdLicencia + incIpdSV;
+    + incIpdAguinaldo + incIpdLicencia + incIpdSV
+    + licAnioAnterior + svAnioAnterior;
 
   // Solo el aguinaldo integra la base de aportes/IRPF. La indemnización, la
   // licencia no gozada, el salario vacacional y las incidencias del IPD van EXENTOS.
@@ -552,6 +574,20 @@ export async function calcularLiquidacionFinal(
         baseCalculo: jornalLiquidoSV, rate: null, amount: incIpdSV,
         calculationDetail: { incidenciaIpd: true, exento: true, dias: diasIncidenciaIpd } as unknown as Prisma.InputJsonValue,
       }] : []),
+      // Licencia / salario vacacional del AÑO ANTERIOR no gozados (saldo arrastrado).
+      // Gravados IRPF, exentos de aportes; jornal actual.
+      ...(licAnioAnterior > 0n ? [{
+        liquidationId: liquidacion.id, employeeId, itemType: ItemType.HABER,
+        concepto: 'LICENCIA_PENDIENTE', descripcion: `Licencia No Gozada (Año Anterior) ${diasAnioAnteriorTxt} x ${jornalTxt}`,
+        baseCalculo: jornalNominal, rate: null, amount: licAnioAnterior,
+        calculationDetail: { diasAnioAnterior, exento: true } as unknown as Prisma.InputJsonValue,
+      }] : []),
+      ...(svAnioAnterior > 0n ? [{
+        liquidationId: liquidacion.id, employeeId, itemType: ItemType.HABER,
+        concepto: 'SALARIO_VACACIONAL', descripcion: `Salario Vacacional (Año Anterior) ${diasAnioAnteriorTxt} x ${jornalLiquidoSVTxt}`,
+        baseCalculo: jornalLiquidoSV, rate: null, amount: svAnioAnterior,
+        calculationDetail: { diasAnioAnterior, exento: true } as unknown as Prisma.InputJsonValue,
+      }] : []),
       // Licencia no gozada + salario vacacional por egreso: días × jornal nominal, EXENTOS.
       ...(licenciaNoGozada > 0n ? [{
         liquidationId: liquidacion.id, employeeId, itemType: ItemType.HABER,
@@ -617,6 +653,13 @@ export async function calcularLiquidacionFinal(
   // egreso integran la base de IRPF; el aguinaldo por egreso va aparte.
   await recalcularIrpfMensual(employeeId, year, month, companyId);
 
+  // MEMORIA / CONTROL DE SALDO: registrar los días de licencia que se LIQUIDAN en
+  // la final (no gozados pagados), para que el saldo refleje el pago.
+  //  - año en curso: los días no gozados que se pagan.
+  //  - año anterior: los días arrastrados que se liquidan.
+  await registrarDiasLiquidadosFinal(employeeId, year, diasNoGozadas, companyId);
+  if (diasAnioAnterior > 0) await registrarDiasLiquidadosFinal(employeeId, year - 1, diasAnioAnterior, companyId);
+
   return {
     liquidacionId: liquidacion.id,
     indemnizacion,
@@ -624,6 +667,7 @@ export async function calcularLiquidacionFinal(
     licenciaNoGozada,
     salarioVacacionalEgreso,
     diasNoGozadas,
+    diasAnioAnterior,
     totalBruto,
     totalDescuentos,
     liquidoPercibir,
@@ -631,6 +675,28 @@ export async function calcularLiquidacionFinal(
     antiguedadMeses,
     mesesIndemnizacion,
   };
+}
+
+// Registra en el saldo de licencia (VacationAccrual) los días que se LIQUIDAN en
+// una liquidación final (días no gozados pagados). Idempotente: SETEA el total
+// (salarios vacacionales gozados confirmados + días pagados en la final), no
+// incrementa, así regenerar la final no duplica. Así el saldo pendiente baja al
+// pagar los días en el egreso ("la final descuenta lo pagado").
+async function registrarDiasLiquidadosFinal(
+  employeeId: string, year: number, diasPagados: number, companyId?: string,
+): Promise<void> {
+  const trunc2 = (n: number) => Math.floor(n * 100) / 100;
+  const tomadosSV = await diasVacacionalesTomados(employeeId, year);
+  const total = trunc2(tomadosSV + Math.max(0, diasPagados));
+  const emp = await prisma.employee.findUnique({ where: { id: employeeId }, select: { fechaIngreso: true } });
+  const accrual = await prisma.vacationAccrual.findUnique({ where: { employeeId_year: { employeeId, year } } });
+  const corresponden = accrual?.diasCorresponden
+    ?? (emp ? diasLicenciaCorrespondientes(calcularAntiguedad(emp.fechaIngreso, new Date(year, 11, 31))) : total);
+  await prisma.vacationAccrual.upsert({
+    where: { employeeId_year: { employeeId, year } },
+    create: { employeeId, year, diasCorresponden: corresponden, diasTomados: total, diasPendientes: Math.max(0, trunc2(corresponden - total)) },
+    update: { diasTomados: total, diasPendientes: Math.max(0, trunc2(corresponden - total)) },
+  });
 }
 
 // Agrega a una liquidación FINAL las INCIDENCIAS del IPD (aguinaldo/licencia/

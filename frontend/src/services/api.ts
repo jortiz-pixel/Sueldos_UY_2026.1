@@ -624,7 +624,7 @@ export const employeesApi = {
   liquidations: (id: string) => api.get<Liquidation[]>(`/employees/${id}/liquidations`).then((r) => r.data),
   vacation: (id: string) => api.get(`/employees/${id}/vacation`).then((r) => r.data),
   vacacionDisponibles: (id: string, year: number, month: number, companyId?: string) =>
-    api.get<{ diasCorresponden: number; diasTomados: number; diasDisponibles: number; jornalNominal: string; jornalLiquido: string }>(
+    api.get<{ diasCorresponden: number; diasTomados: number; diasDisponibles: number; diasAnioAnterior: number; jornalNominal: string; jornalLiquido: string }>(
       `/employees/${id}/vacation-disponibles`, { params: { year, month, companyId } },
     ).then((r) => r.data),
 };
@@ -666,8 +666,8 @@ export const liquidationApi = {
   generateBatch: (data: object) => api.post('/liquidation/generate-batch', data).then((r) => r.data),
   generateAguinaldo: (data: object) => api.post('/liquidation/aguinaldo', data).then((r) => r.data),
   generateLicencia: (data: object) => api.post('/liquidation/licencia', data).then((r) => r.data),
-  recalcFinalDias: (id: string, diasLicencia: number) =>
-    api.post(`/liquidation/${id}/final-dias`, { diasLicencia }).then((r) => r.data),
+  recalcFinalDias: (id: string, diasLicencia: number, diasAnioAnterior?: number) =>
+    api.post(`/liquidation/${id}/final-dias`, { diasLicencia, ...(diasAnioAnterior !== undefined ? { diasAnioAnterior } : {}) }).then((r) => r.data),
   generateFinal: (data: object) => api.post('/liquidation/final', data).then((r) => r.data),
   preview: (id: string) => api.get<Liquidation>(`/liquidation/${id}/preview`).then((r) => r.data),
   confirm: (id: string) => api.post(`/liquidation/${id}/confirm`).then((r) => r.data),

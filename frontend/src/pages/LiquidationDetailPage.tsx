@@ -478,6 +478,7 @@ export default function LiquidationDetailPage() {
   }, [liq?.diasTrabajados, liq?.type, esJornalero]);
   // Salario vacacional a gozar (liquidación LICENCIA / especial).
   const [vacDias, setVacDias] = useState('');
+  const [vacDiasAnioAnt, setVacDiasAnioAnt] = useState(''); // días licencia año anterior no gozados (final)
   const [vacAnticipar, setVacAnticipar] = useState(false);
 
   // Salario vacacional: días que le CORRESPONDEN / DISPONIBLES, para prellenar
@@ -495,10 +496,20 @@ export default function LiquidationDetailPage() {
       setVacDias(String(vacInfo.diasDisponibles));
       vacPrefillDone.current = true;
     } else if (liq.type === 'LIQUIDACION_FINAL' && liq.items) {
-      // La final trae los días de licencia no gozada en el detalle del ítem.
-      const it = liq.items.find((i) => i.concepto === 'SALARIO_VACACIONAL' || i.concepto === 'LICENCIA_NO_GOZADA');
-      const det = it?.calculationDetail as { diasNoGozadas?: number } | null | undefined;
-      if (det?.diasNoGozadas != null) { setVacDias(String(det.diasNoGozadas)); vacPrefillDone.current = true; }
+      // La final trae los días de licencia no gozada (año en curso) en el detalle
+      // del ítem de egreso; los del AÑO ANTERIOR en el ítem LICENCIA_PENDIENTE.
+      const itEgreso = liq.items.find((i) =>
+        (i.concepto === 'SALARIO_VACACIONAL' || i.concepto === 'LICENCIA_NO_GOZADA')
+        && (i.calculationDetail as { diasNoGozadas?: number } | null)?.diasNoGozadas != null);
+      const detEgreso = itEgreso?.calculationDetail as { diasNoGozadas?: number } | null | undefined;
+      if (detEgreso?.diasNoGozadas != null) setVacDias(String(detEgreso.diasNoGozadas));
+      const itAnt = liq.items.find((i) => i.concepto === 'LICENCIA_PENDIENTE');
+      const detAnt = itAnt?.calculationDetail as { diasAnioAnterior?: number } | null | undefined;
+      // Si ya hay línea del año anterior, prellenar con sus días; si no, con el
+      // saldo pendiente del año previo que informa el preview.
+      if (detAnt?.diasAnioAnterior != null) setVacDiasAnioAnt(String(detAnt.diasAnioAnterior));
+      else if (vacInfo && vacInfo.diasAnioAnterior > 0) setVacDiasAnioAnt(String(vacInfo.diasAnioAnterior));
+      if (detEgreso?.diasNoGozadas != null) vacPrefillDone.current = true;
     }
   }, [liq?.type, vacInfo, liq?.items]);
 
@@ -564,7 +575,7 @@ export default function LiquidationDetailPage() {
 
   // Regenera la liquidación por EGRESO con los días de licencia a pagar.
   const finalDiasMutation = useMutation({
-    mutationFn: (vars: { dias: number; silent?: boolean }) => liquidationApi.recalcFinalDias(id!, vars.dias),
+    mutationFn: (vars: { dias: number; diasAnioAnterior?: number; silent?: boolean }) => liquidationApi.recalcFinalDias(id!, vars.dias, vars.diasAnioAnterior),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['liquidation', id] });
       queryClient.invalidateQueries({ queryKey: ['vac-disponibles'] });
@@ -583,14 +594,27 @@ export default function LiquidationDetailPage() {
     setVacDias(val);
     if (vacTimer.current) clearTimeout(vacTimer.current);
     const n = Number(val);
-    if (!(n > 0)) return;
     if (esFinal) {
-      vacTimer.current = setTimeout(() => finalDiasMutation.mutate({ dias: n, silent: true }), 700);
+      if (n < 0) return;
+      const anioAnt = Number(vacDiasAnioAnt) || 0;
+      vacTimer.current = setTimeout(() => finalDiasMutation.mutate({ dias: n, diasAnioAnterior: anioAnt, silent: true }), 700);
       return;
     }
+    if (!(n > 0)) return;
     // No auto-recalcular si supera los disponibles sin "anticipar" (evita el error a cada tecla).
     if (vacInfo && n > vacInfo.diasDisponibles && !vacAnticipar) return;
     vacTimer.current = setTimeout(() => vacacionalMutation.mutate({ dias: n, silent: true }), 700);
+  };
+
+  // Días de licencia del AÑO ANTERIOR no gozados (solo final): al cambiarlos,
+  // regenera la final con esos días (+ los días del año en curso ya cargados).
+  const onVacDiasAnioAntChange = (val: string) => {
+    setVacDiasAnioAnt(val);
+    if (vacTimer.current) clearTimeout(vacTimer.current);
+    const anioAnt = Number(val);
+    if (anioAnt < 0) return;
+    const n = Number(vacDias) || 0;
+    vacTimer.current = setTimeout(() => finalDiasMutation.mutate({ dias: n, diasAnioAnterior: anioAnt, silent: true }), 700);
   };
 
   const addItemMutation = useMutation({
@@ -904,7 +928,7 @@ export default function LiquidationDetailPage() {
           </p>
           <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
             <div>
-              <label className="form-label">Días de licencia a pagar</label>
+              <label className="form-label">Días de licencia a pagar (año en curso)</label>
               <input type="number" min="0" max="60" step="0.01" value={vacDias} onChange={(e) => onVacDiasChange(e.target.value)} placeholder="ej. 4,72" className="form-input" />
               {vacInfo && (
                 <p className="text-[11px] text-gray-500 mt-1">
@@ -912,8 +936,17 @@ export default function LiquidationDetailPage() {
                 </p>
               )}
             </div>
+            <div>
+              <label className="form-label">Días licencia año anterior no gozados</label>
+              <input type="number" min="0" max="60" step="0.01" value={vacDiasAnioAnt} onChange={(e) => onVacDiasAnioAntChange(e.target.value)} placeholder="0" className="form-input" />
+              <p className="text-[11px] text-gray-500 mt-1">
+                {vacInfo && vacInfo.diasAnioAnterior > 0
+                  ? <>saldo pendiente año anterior: <b>{vacInfo.diasAnioAnterior}</b></>
+                  : 'si le quedaron días del año anterior, cargalos acá'}
+              </p>
+            </div>
             <div className="flex items-start">
-              <button onClick={() => { const n = Number(vacDias); if (n >= 0) finalDiasMutation.mutate({ dias: n }); }} disabled={vacDias === '' || finalDiasMutation.isPending} className="btn-primary btn-sm w-full">
+              <button onClick={() => { const n = Number(vacDias); if (n >= 0) finalDiasMutation.mutate({ dias: n, diasAnioAnterior: Number(vacDiasAnioAnt) || 0 }); }} disabled={vacDias === '' || finalDiasMutation.isPending} className="btn-primary btn-sm w-full">
                 {finalDiasMutation.isPending ? 'Calculando…' : 'Recalcular ahora'}
               </button>
             </div>
