@@ -331,6 +331,25 @@ export async function calcularLiquidacionFinal(
   const year = fechaEgreso.getFullYear();
   const month = fechaEgreso.getMonth() + 1;
 
+  // Final YA existente (si se está REGENERANDO): se leen los días ya cargados
+  // (licencia del año en curso y del año anterior) para NO reliquidarlos. Solo se
+  // recalculan desde cero en la PRIMera generación o si vienen overrides.
+  const finalPrevio = await prisma.liquidation.findFirst({
+    where: {
+      employeeId, type: LiquidationType.LIQUIDACION_FINAL, year, month,
+      ...(companyId ? { period: { is: { companyId } } } : {}),
+    },
+    include: { items: { select: { concepto: true, calculationDetail: true } } },
+  });
+  const diasPrevEgreso = (finalPrevio?.items.find((i) =>
+    (i.concepto === 'LICENCIA_NO_GOZADA' || i.concepto === 'SALARIO_VACACIONAL')
+    && (i.calculationDetail as { diasNoGozadas?: number } | null)?.diasNoGozadas != null,
+  )?.calculationDetail as { diasNoGozadas?: number } | null)?.diasNoGozadas;
+  const diasPrevAnioAnt = (finalPrevio?.items.find((i) =>
+    i.concepto === 'LICENCIA_PENDIENTE'
+    && (i.calculationDetail as { diasAnioAnterior?: number } | null)?.diasAnioAnterior != null,
+  )?.calculationDetail as { diasAnioAnterior?: number } | null)?.diasAnioAnterior;
+
   // Jornal nominal (básico / 30): base de la licencia no gozada y del salario
   // vacacional por egreso (ambos EXENTOS en la liquidación final).
   const jornalNominal = multiplyFraction(salarioBase, 1, 30);
@@ -345,7 +364,11 @@ export async function calcularLiquidacionFinal(
   const antiguedadMeses = calcularAntiguedadMeses(employee.fechaIngreso, fechaEgreso);
   const antiguedadAnios = Math.floor(antiguedadMeses / 12);
 
-  const mesesIndemnizacion = generaIndemnizacion ? Math.min(antiguedadAnios, 6) : 0;
+  // IPD = 1 mensualidad por cada AÑO o FRACCIÓN de antigüedad (desde la fecha de
+  // ingreso), con MÍNIMO 1 (si tiene menos de un año, se computa 1 año igual) y
+  // tope 6 (art. 10 Ley 10.489). Rosell: 1 año + fracción → 2 (validado vs GNS).
+  const mesesPorAntiguedad = Math.max(1, antiguedadAnios + ((antiguedadMeses % 12) > 0 ? 1 : 0));
+  const mesesIndemnizacion = generaIndemnizacion ? Math.min(mesesPorAntiguedad, 6) : 0;
   const indemnizacion = salarioBase * BigInt(mesesIndemnizacion);
 
   // Días de licencia NO GOZADA: días GENERADOS en el año del egreso menos los ya
@@ -378,9 +401,13 @@ export async function calcularLiquidacionFinal(
   // No se redondea durante el cálculo; el resultado final en días se TRUNCA a 2
   // decimales (criterio GNS: 2,3888 → 2,38), y esos días se multiplican por el jornal.
   const trunc2 = (n: number) => Math.floor(n * 100) / 100;
+  // Días a pagar: override explícito → los días YA cargados en la final (no
+  // reliquidar al regenerar) → cálculo automático (generados − tomados).
   const diasNoGozadas = diasLicenciaOverride != null
     ? Math.max(0, trunc2(diasLicenciaOverride))
-    : Math.max(0, trunc2(diasGenerados - diasTomados));
+    : (diasPrevEgreso != null
+      ? Math.max(0, trunc2(diasPrevEgreso))
+      : Math.max(0, trunc2(diasGenerados - diasTomados)));
   const diasNoGozadasTxt = diasNoGozadas.toFixed(2);
   const licenciaNoGozada = BigInt(Math.round(Number(jornalNominal) * diasNoGozadas));
 
@@ -409,7 +436,10 @@ export async function calcularLiquidacionFinal(
   const accrualPrev = await prisma.vacationAccrual.findUnique({
     where: { employeeId_year: { employeeId, year: year - 1 } },
   });
-  const diasAnioAnterior = Math.max(0, trunc2(diasAnioAnteriorOverride ?? accrualPrev?.diasPendientes ?? 0));
+  // Override explícito → días ya cargados (no reliquidar) → saldo pendiente del año previo.
+  const diasAnioAnterior = Math.max(0, trunc2(
+    diasAnioAnteriorOverride ?? diasPrevAnioAnt ?? accrualPrev?.diasPendientes ?? 0,
+  ));
   const diasAnioAnteriorTxt = diasAnioAnterior.toFixed(2);
   const licAnioAnterior = BigInt(Math.round(Number(jornalNominal) * diasAnioAnterior));
   const svAnioAnterior = BigInt(Math.round(Number(jornalLiquidoSV) * diasAnioAnterior));
@@ -547,7 +577,20 @@ export async function calcularLiquidacionFinal(
     },
   });
 
-  await prisma.payrollItem.deleteMany({ where: { liquidationId: liquidacion.id } });
+  // PRESERVAR los conceptos agregados A MANO al regenerar (ajustes, retención
+  // judicial, viáticos, partidas de egreso cargadas a mano, etc.): se borran solo
+  // los ítems que arma el cálculo automático. Así regenerar NO pierde lo manual.
+  const itemsPrevios = await prisma.payrollItem.findMany({ where: { liquidationId: liquidacion.id } });
+  const esManualFinal = (it: { concepto: string; calculationDetail: unknown }) =>
+    it.concepto.startsWith('AJUSTE')
+    || (it.calculationDetail as { egresoManual?: boolean } | null)?.egresoManual === true
+    || ['FALTAS', 'HORAS_TARDE', 'DESCANSO_TRABAJADO', 'REINTEGRO_GASTOS', 'RETENCION_JUDICIAL', 'VIATICOS', 'VIATICOS_GRAVADOS', 'PRIMA_ANTIGUEDAD'].includes(it.concepto);
+  const manualIds = itemsPrevios.filter(esManualFinal).map((i) => i.id);
+  if (manualIds.length > 0) {
+    await prisma.payrollItem.deleteMany({ where: { liquidationId: liquidacion.id, id: { notIn: manualIds } } });
+  } else {
+    await prisma.payrollItem.deleteMany({ where: { liquidationId: liquidacion.id } });
+  }
   await prisma.payrollItem.createMany({
     data: [
       // HABERES. Indemnización (IPD) solo por despido; EXENTA. Sin preaviso (no aplica en Uruguay).
@@ -654,6 +697,18 @@ export async function calcularLiquidacionFinal(
   // IRPF por TRABAJADOR y MES: la licencia no gozada y el salario vacacional por
   // egreso integran la base de IRPF; el aguinaldo por egreso va aparte.
   await recalcularIrpfMensual(employeeId, year, month, companyId);
+
+  // Recomputar los totales desde TODOS los ítems (incluye los conceptos manuales
+  // preservados), ya con el IRPF definitivo.
+  const todosItems = await prisma.payrollItem.findMany({
+    where: { liquidationId: liquidacion.id }, select: { itemType: true, amount: true },
+  });
+  const thFinal = todosItems.filter((i) => i.itemType === ItemType.HABER).reduce((s, i) => s + i.amount, 0n);
+  const tdFinal = todosItems.filter((i) => i.itemType === ItemType.DESCUENTO_OBRERO).reduce((s, i) => s + i.amount, 0n);
+  await prisma.liquidation.update({
+    where: { id: liquidacion.id },
+    data: { totalHaberes: thFinal, totalDescuentos: tdFinal, liquidoPercibir: maxBigInt(0n, thFinal - tdFinal) },
+  });
 
   // MEMORIA / CONTROL DE SALDO: registrar los días de licencia que se LIQUIDAN en
   // la final (no gozados pagados), para que el saldo refleje el pago.

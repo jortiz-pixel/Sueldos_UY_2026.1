@@ -9,7 +9,7 @@ import { generarLiquidacionMensual, confirmarLiquidacion, valorJornalFalta, calc
 import { esMiCasaSA, grupoConsejoDeEmpresa, TIPO_APORTE_CONSTRUCCION } from '../services/construccion.service';
 import { applyRate, divRoundHalfUp } from '../utils/money';
 import { calcularAguinaldo, calcularAguinaldoBrutoSemestre } from '../services/aguinaldo.service';
-import { calcularLiquidacionLicencia, calcularLiquidacionFinal, agregarIncidenciasIpdFaltantes } from '../services/vacation.service';
+import { calcularLiquidacionLicencia, calcularLiquidacionFinal } from '../services/vacation.service';
 import { calcularAportesObreros, calcularAportesPatronales, fonasaCargasDeSeguroSalud } from '../services/bps.service';
 import { resolverContratoEnMes } from '../services/contract.service';
 import { recordAudit } from '../services/audit.service';
@@ -1435,14 +1435,33 @@ liquidationRouter.post('/:id/recalcular', authenticate, requireRole(UserRole.ADM
     if (liquidation.status !== LiquidationStatus.BORRADOR) {
       throw new AppError(409, 'Solo se puede recalcular en BORRADOR. Desconfirmá primero.');
     }
-    // En una liquidación FINAL, el botón "Recalcular" DETECTA y agrega las
-    // incidencias del IPD que falten (finales generadas antes de que existieran),
-    // sin tener que borrar y volver a generar. Idempotente; no re-crea las que el
-    // usuario haya borrado a mano salvo que vuelva a apretar Recalcular.
     if (liquidation.type === LiquidationType.LIQUIDACION_FINAL) {
-      await agregarIncidenciasIpdFaltantes(req.params.id);
+      // Recalcular una FINAL la REGENERA detectando la causal (despido/renuncia/
+      // término) del contrato del egreso y rearmando las partidas que correspondan:
+      // completa lo que falte (indemnización, incidencias del IPD, etc.) SIN
+      // reliquidar los días ya cargados (año en curso y anterior) ni perder los
+      // conceptos manuales (los preserva calcularLiquidacionFinal).
+      const full = await prisma.liquidation.findUnique({ where: { id: req.params.id }, include: { period: true } });
+      const snap = full?.parametersSnapshot as { fechaEgreso?: string } | null;
+      let fechaEgreso = snap?.fechaEgreso ? new Date(snap.fechaEgreso) : null;
+      if (!fechaEgreso) {
+        const contratoBaja = await prisma.contrato.findFirst({
+          where: { employeeId: liquidation.employeeId, companyId: full?.period?.companyId ?? undefined, fechaFin: { not: null } },
+          orderBy: { fechaFin: 'desc' },
+        });
+        fechaEgreso = contratoBaja?.fechaFin ?? null;
+      }
+      if (fechaEgreso) {
+        await calcularLiquidacionFinal(
+          liquidation.employeeId, liquidation.periodId, fechaEgreso, req.user!.userId,
+          full?.period?.companyId ?? undefined,
+        );
+      } else {
+        await recalcularLiquidacion(req.params.id);
+      }
+    } else {
+      await recalcularLiquidacion(req.params.id);
     }
-    await recalcularLiquidacion(req.params.id);
     // Recalcular el titular del mes: si cambió la materia gravada de un
     // trabajador, su ficto (mayor sueldo) puede haberse movido.
     const periodRec = await prisma.payrollPeriod.findUnique({ where: { id: liquidation.periodId }, select: { companyId: true } });
